@@ -1,6 +1,6 @@
 import { db } from "../db.js";
 import { AppError } from "../utils/AppError.js";
-import { ai } from "../services/gemini.js";
+import { generate } from "../services/gemini.js";
 import { retrieve } from "../services/retrieval.js";
 
 const SYSTEM_PROMPT = `You answer questions using ONLY the numbered excerpts inside <context>.
@@ -34,7 +34,7 @@ const ask = async (req, res) => {
     .map((s, i) => `[${i + 1}] (${s.filename}, page ${s.page ?? "?"})\n${s.content}`)
     .join("\n\n");
 
-  const response = await ai.models.generateContent({
+  const response = await generate({
     model: "gemini-2.5-flash",
     contents: `<context>\n${context}\n</context>\n\nQuestion: ${question}`,
     config: { systemInstruction: SYSTEM_PROMPT },

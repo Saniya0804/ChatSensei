@@ -1,24 +1,18 @@
-import express from "express";
 import multer from "multer";
-import { db } from "../db.js";
 import { PDFLoader } from "@langchain/community/document_loaders/fs/pdf";
 import { RecursiveCharacterTextSplitter } from "@langchain/textsplitters";
-import { Document } from "@langchain/core/documents";
-import { GoogleGenerativeAIEmbeddings } from "@langchain/google-genai";
-import { HNSWLib } from "@langchain/community/vectorstores/hnswlib";
-import fs from "fs/promises";
-import { getUserStorePath, storeExists } from "../utils/vectorStore.js";
-import { rebuildUserIndex } from "../utils/rebuildIndex.js";
-import dotenv from "dotenv";
-dotenv.config();
-const storage=multer.memoryStorage();
-const uploadMiddleware=multer({
-    storage:storage,
-    limits:{fileSize:10*1024*1024},
-    fileFilter:(req,file,cb)=>{
-        if(file.mimetype!=="application/pdf") return cb(new Error("Only PDF files are allowed"));
-        cb(null,true);
-    }
+import { db } from "../db.js";
+import { AppError } from "../utils/AppError.js";
+import { embed, toVector } from "../services/embeddings.js";
+
+const uploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype !== "application/pdf")
+      return cb(new AppError(400, "Only PDF files are allowed"));
+    cb(null, true);
+  },
 }).single("pdf");
 
 const splitter = new RecursiveCharacterTextSplitter({
@@ -26,149 +20,85 @@ const splitter = new RecursiveCharacterTextSplitter({
   chunkOverlap: 200,
 });
 
-const upload=async(req,res)=>{
- try{
-        if(!req.file){
-            return res.status(400).json({
-                success:false,
-                message:"No file uploaded"
-            });
-        }
-        const filename=req.file.originalname;
-        const pdfData=req.file.buffer;
-        const userId=req.userId;
-        const [result]=await db.query("insert into pdf_files(filename,userid,pdf_data) values(?,?,?)",[filename,userId,pdfData]);
-       console.log(result);
-       const pdfId = result.insertId;
+const upload = async (req, res) => {
+  if (!req.file) throw new AppError(400, "No file uploaded");
 
-       // 2. NEW: Parse this PDF into text
-       const blob = new Blob([pdfData], { type: "application/pdf" });
-    const loader = new PDFLoader(blob);
-    const docs = await loader.load();
+  const pdfData = req.file.buffer;
+  if (pdfData.subarray(0, 5).toString() !== "%PDF-")
+    throw new AppError(400, "File is not a valid PDF");
 
-    // 3. NEW: Split into chunks
-    const chunks = await splitter.splitDocuments(docs);
-    const docsWithMetadata = chunks.map(
-      (chunk) =>
-        new Document({
-          pageContent: chunk.pageContent,
-          metadata: { pdfId, filename },
-        })
+  const filename = req.file.originalname;
+  const userId = req.userId;
+
+  const pages = await new PDFLoader(new Blob([pdfData], { type: "application/pdf" })).load();
+  const chunks = await splitter.splitDocuments(pages);
+  if (chunks.length === 0)
+    throw new AppError(422, "No readable text found. Scanned PDFs are not supported yet.");
+
+  const vectors = await embed(chunks.map((c) => c.pageContent));
+  if (vectors[0].length !== 768)
+    throw new Error(`Expected 768-dimension embeddings, got ${vectors[0].length}`);
+
+  const client = await db.connect();
+  try {
+    await client.query("begin");
+
+    const { rows } = await client.query(
+      "insert into pdf_files(user_id, filename, pdf_data) values($1, $2, $3) returning id",
+      [userId, filename, pdfData]
     );
+    const pdfId = rows[0].id;
 
-    // 4. NEW: Create embeddings, save/update the index on disk
-    const embeddings = new GoogleGenerativeAIEmbeddings({
-      model: "gemini-embedding-001",
-      apiKey: process.env.GOOGLE_API_KEY,
-    });
-
-    const storePath = getUserStorePath(userId);
-    await fs.mkdir(storePath, { recursive: true });
-
-    if (await storeExists(storePath)) {
-      const vectorStore = await HNSWLib.load(storePath, embeddings);
-      await vectorStore.addDocuments(docsWithMetadata);
-      await vectorStore.save(storePath);
-    } else {
-      await rebuildUserIndex(userId);
+    const BATCH = 50;
+    for (let start = 0; start < chunks.length; start += BATCH) {
+      const slice = chunks.slice(start, start + BATCH);
+      const params = [];
+      const placeholders = slice.map((chunk, i) => {
+        const n = params.length;
+        params.push(
+          pdfId,
+          userId,
+          chunk.metadata?.loc?.pageNumber ?? null,
+          start + i,
+          chunk.pageContent,
+          toVector(vectors[start + i])
+        );
+        return `($${n + 1}, $${n + 2}, $${n + 3}, $${n + 4}, $${n + 5}, $${n + 6}::vector)`;
+      });
+      await client.query(
+        `insert into chunks(document_id, user_id, page, chunk_index, content, embedding)
+         values ${placeholders.join(", ")}`,
+        params
+      );
     }
-res.json({
-            success:true,
-            message:"File uploaded successfully",
-            //pdfId:result.insertId
-        });
-    }
-        catch(error){
-            console.error("Error uploading file:",error);
-            res.status(500).json({
-                success:false,
-                message:"Error uploading file"
-            });
-        }
-        
-}
-const fetch=async(req,res)=>{
-try{
-    const userid=req.userId;
-    const [rows]=await db.query("select id,filename from pdf_files where userid=?",[userid]);
-    console.log(rows);
-    res.json({
-        success:true,
-        files:rows
-    });
-}
-catch(error){
-    console.log(error);
-    res.status(500).json({
-        success:false,
-        message:"Server Error"
-    });
-}
+
+    await client.query("commit");
+  } catch (err) {
+    await client.query("rollback");
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  res.status(201).json({ success: true, message: "File uploaded successfully" });
 };
 
-const deleteFile=async(req,res)=>{
-    try{
-        const fileId=parseInt(req.params.id);
-        const userId = req.userId;
-        const [result]=await db.query("delete from pdf_files where id=? and userid=?",[fileId,userId]);
-        if(result.affectedRows===0){
-            return res.status(404).json({
-                success:false,
-                message:"File not found"
-            });
-        }
-        // Delete the corresponding vector store file
-        const [rows]=await db.query("select * from pdf_files where userid=?",[userId]);
-        const storePath=getUserStorePath(userId);
-        if(rows.length==0)
-        {
-            //no pdf left remove index folder completely
-            await fs.rm(storePath,{recursive:true,force:true});
-        }
-        else
-        {
-            const allDocs=[];
-            for(const row of rows){
-                const blob=new Blob([new Uint8Array(row.pdf_data)],{
-                    type:"application/pdf"
-                });
-                const loader=new PDFLoader(blob);
-                const docs=await loader.load();
-                const chunks=await splitter.splitDocuments(docs);
-
-                allDocs.push(
-                    ...chunks.map((c)=>new Document({
-                        pageContent:c.pageContent,
-                        metadata:{pdfId:row.id,filename:row.filename}
-                    }))
-                );
-            }
-            const embeddings=new GoogleGenerativeAIEmbeddings({
-                model:"gemini-embedding-001",
-                apiKey:process.env.GOOGLE_API_KEY
-            });
-            const vectorStore=await HNSWLib.fromDocuments(allDocs,embeddings);
-            await fs.mkdir(storePath,{recursive:true});
-            await vectorStore.save(storePath);
-        }
-        res.json({
-            success:true,
-            message:"File deleted successfully"
-        })
-    }
-    catch(err){
-        console.log(err);
-        res.status(500).json({
-            success:false,
-            message:"Server Error"
-        })
-    }
-}
-
-
-export{
-    upload,
-    uploadMiddleware,
-    fetch,
-    deleteFile
+const fetch = async (req, res) => {
+  const { rows } = await db.query(
+    "select id, filename from pdf_files where user_id=$1 order by id desc",
+    [req.userId]
+  );
+  res.json({ success: true, files: rows });
 };
+
+const deleteFile = async (req, res) => {
+  const fileId = parseInt(req.params.id);
+  const { rowCount } = await db.query(
+    "delete from pdf_files where id=$1 and user_id=$2",
+    [fileId, req.userId]
+  );
+  if (rowCount === 0) throw new AppError(404, "File not found");
+  res.json({ success: true, message: "File deleted successfully" });
+};
+
+export { upload, uploadMiddleware, fetch, deleteFile };

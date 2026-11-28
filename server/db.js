@@ -1,25 +1,49 @@
 import "dotenv/config";
-import mysql from "mysql2/promise";
-import {createTables} from "./database.js";
-const dbConfig = {
-  host: process.env.DB_HOST,
-  port: process.env.DB_PORT || 3306,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  ...(process.env.DB_SSL === "true" ? { ssl: { rejectUnauthorized: false } } : {}),
-};
-export const dbName = process.env.DB_NAME || "pdf_chatbot";
-export const db = mysql.createPool({
-  ...dbConfig,
-  database: dbName,
-  waitForConnections: true,
-  connectionLimit: 10,
+import fs from "fs/promises";
+import path from "path";
+import pg from "pg";
+
+export const db = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 10,
 });
 
+db.on("error", (err) => console.error("Unexpected DB pool error", err));
+
+async function migrate() {
+  await db.query(
+    `create table if not exists _migrations (
+       name text primary key,
+       ran_at timestamptz not null default now()
+     )`
+  );
+
+  const dir = path.join(import.meta.dirname, "db", "migrations");
+  const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".sql")).sort();
+
+  for (const file of files) {
+    const done = await db.query("select 1 from _migrations where name=$1", [file]);
+    if (done.rowCount > 0) continue;
+
+    const sql = await fs.readFile(path.join(dir, file), "utf8");
+    const client = await db.connect();
+    try {
+      await client.query("begin");
+      await client.query(sql);
+      await client.query("insert into _migrations(name) values($1)", [file]);
+      await client.query("commit");
+      console.log("migrated", file);
+    } catch (err) {
+      await client.query("rollback");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+}
+
 export async function initDb() {
-  const bootstrap = await mysql.createConnection(dbConfig);
-  await bootstrap.query(`create database if not exists \`${dbName}\``);
-  await bootstrap.end();
-  await createTables(db);
-  console.log("Connected to MySQL database");
+  await migrate();
+  console.log("Connected to PostgreSQL database");
 }

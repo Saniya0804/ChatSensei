@@ -1,6 +1,6 @@
 # ChatSensei 📄🤖
 
-**ChatSensei** is a full-stack Retrieval-Augmented Generation (RAG) platform that allows users to chat with their PDF documents. Upload PDFs, ask questions in natural language, and get context-aware answers based on relevant document content.
+**ChatSensei** is a full-stack Retrieval-Augmented Generation (RAG) application that lets you chat with your PDF documents. Upload PDFs, ask questions in natural language, and get answers grounded in your documents, with numbered citations pointing to the source passages.
 
 <p align="center">
   <a href="https://chat-sensei-omega.vercel.app">
@@ -15,132 +15,159 @@
 
 | Component | Platform | URL |
 |---|---|---|
-| Frontend | Vercel | [ChatSensei Live Website](https://chat-sensei-omega.vercel.app) |
-| Backend API | Render | [ChatSensei API](https://chatsensei-api.onrender.com) |
-| Database | Aiven | Managed MySQL database |
+| Frontend | Vercel | [chat-sensei-omega.vercel.app](https://chat-sensei-omega.vercel.app) |
+| Backend API | Render | [chatsensei-api.onrender.com](https://chatsensei-api.onrender.com) |
+| Database | Supabase | Managed PostgreSQL with the `pgvector` extension |
 
-Visit the live website to register an account, upload a PDF, and ask questions about its contents.
+> **Note:** The backend runs on Render's free tier, which sleeps when idle. The first request after a quiet period can take up to a minute while the service wakes up.
 
 ## ✨ Features
 
-- **Document Q&A with RAG:** Ask questions about PDF documents and receive answers grounded in retrieved document content.
-- **Multi-document support:** Query across multiple saved PDFs and supported temporary uploads.
-- **Semantic search:** Generate embeddings using Google's Gemini embedding model and retrieve relevant document chunks with HNSW vector search.
-- **Multi-session chat:** Create multiple chat sessions and retrieve previous conversations.
-- **User authentication:** Register and log in with a username and password.
-- **PDF management:** Upload, list, and delete PDF files.
-- **Persistent storage:** Store users, PDF records, chat sessions, and messages in MySQL according to the configured database schema.
-- **AI-powered responses:** Generate context-aware answers using Google's Gemini chat model.
-- **Cloud deployment:** Host the frontend on Vercel, backend on Render, and database on Aiven.
+- **Document Q&A with RAG:** Ask questions about your PDFs and get answers grounded in retrieved passages.
+- **Cited answers:** Every answer references numbered source excerpts (filename and page), and the citations are stored with each message.
+- **Semantic search in PostgreSQL:** Chunk embeddings live in a `pgvector` column with an HNSW index, searched by cosine distance.
+- **Multi-document support:** Search across all of your uploaded PDFs at once.
+- **Multi-session chat:** Create separate conversations and reopen previous ones. A chat is named after its first question.
+- **User authentication:** Register and log in with a username and password (bcrypt + JWT).
+- **PDF management:** Upload, list, and delete PDFs. Deleting a PDF removes its vectors automatically, with no re-indexing.
+- **Transactional ingestion:** A PDF and its chunks are saved together, so a failed upload never leaves a document without vectors.
+- **Resilient AI calls:** Gemini requests retry with exponential backoff on temporary errors (rate limits and overloads).
 
 ## 🏗️ System Architecture
 
 ```mermaid
 flowchart TD
-    A[User] --> B[Next.js Frontend]
-    B -->|HTTPS API Requests| C[Express Backend on Render]
-    C --> D[MySQL Database on Aiven]
-    C --> E[PDF Parsing and Chunking]
-    E --> F[Gemini Embeddings]
-    F --> G[HNSW Vector Search]
-    G --> H[Relevant Document Chunks]
-    H --> I[Gemini Chat Model]
-    I --> C
-    C -->|API Responses| B
+    A[User] --> B[Next.js Frontend on Vercel]
+    B -->|HTTPS + JWT| C[Express API on Render]
+    C --> D[(Supabase PostgreSQL)]
+
+    subgraph Ingestion [Upload flow]
+        C --> E[Parse PDF and split into chunks]
+        E --> F[Gemini embeddings, 768 dimensions]
+        F --> G[(chunks table with pgvector)]
+    end
+
+    subgraph Query [Question flow]
+        C --> H[Embed the question]
+        H --> I[Cosine similarity search, top 5 chunks]
+        I --> J[Gemini 2.5 Flash]
+        J --> C
+    end
+
+    G --- D
+    I --- D
 ```
 
-### How it works
+### Upload flow
 
-1. Users register or log in through the frontend.
-2. The backend processes requests and interacts with the MySQL database.
-3. Uploaded PDFs are parsed into text and split into smaller chunks.
-4. Gemini generates vector embeddings for the document chunks.
-5. HNSW retrieves the most relevant chunks for a question.
-6. The retrieved context is passed to Gemini to generate an answer.
-7. Questions and answers are stored in MySQL and associated with chat sessions.
+1. The user uploads a PDF (maximum 10 MB). The server checks the file's magic bytes (`%PDF-`), not just the declared type.
+2. `PDFLoader` extracts the text page by page, and a recursive splitter cuts it into ~1,000-character chunks with 200 characters of overlap.
+3. Gemini (`gemini-embedding-001`) converts each chunk into a 768-dimension vector, in batches with retries.
+4. In a single database transaction, the PDF record and all of its chunks (text, page number, embedding) are inserted. If anything fails, everything rolls back.
 
-**Note:** The current architecture uses an in-memory HNSW index. Unless vector-index persistence is implemented separately, the index may need to be rebuilt after a backend restart. This is separate from MySQL persistence.
+### Question flow
+
+1. The server confirms that the chat session belongs to the logged-in user.
+2. The question is embedded and compared against the user's chunks with pgvector's cosine distance operator (`<=>`). The five closest chunks are returned.
+3. The chunks are numbered and placed inside `<context>` tags, together with a system prompt that tells the model to answer only from the excerpts, to treat them as untrusted text, and to cite them as `[1]`, `[2]`.
+4. `gemini-2.5-flash` writes the answer. The question, answer, and citations are saved to the database.
 
 ## 🧰 Tech Stack
 
 ### Frontend
-- Next.js 16 — App Router
+- Next.js 16 (App Router)
 - React 19
 - TypeScript
 - Tailwind CSS 4
 
 ### Backend
-- Node.js
-- Express 5
-- MySQL2
-- Multer for file uploads
+- Node.js 20.11+ and Express 5
+- PostgreSQL with `pg`
+- `multer` for file uploads
+- `zod` for request validation
+- `helmet` and `express-rate-limit` for hardening
+- `bcryptjs` and `jsonwebtoken` for authentication
 
 ### AI and Retrieval
-- LangChain
-- `@langchain/community`
-- `@langchain/core`
-- `@langchain/classic`
-- `@langchain/google-genai`
-- Google Gemini `gemini-embedding-001`
-- Google Gemini `gemini-2.5-flash`
-- `hnswlib-node`
-- `pdf-parse` and/or LangChain `PDFLoader`
+- `pgvector` (HNSW index, cosine distance)
+- Google Gemini `gemini-embedding-001` (768-dimension output)
+- Google Gemini `gemini-2.5-flash` for answer generation
+- `@google/genai` (Google's official SDK)
+- LangChain `PDFLoader` and text splitters for PDF parsing and chunking
 
-### Database and Deployment
-- Aiven for MySQL
-- Render
-- Vercel
-- Git and GitHub
+### Deployment
+- Vercel (frontend), Render (backend), Supabase (PostgreSQL)
 
 ## 📁 Project Structure
 
 ```text
 ChatSensei/
-├── client/
+├── client/                      # Next.js frontend
 │   └── app/
-│       ├── page.tsx
+│       ├── page.tsx             # Landing page
 │       ├── login/
 │       ├── register/
-│       └── dashboard/
+│       ├── dashboard/           # Upload, file list, and chat UI
+│       └── config.ts            # API base URL
 │
-└── server/
-    ├── controllers/
-    ├── routes/
-    ├── database.js
-    └── server.js
+└── server/                      # Express backend
+    ├── server.js                # Entry point: init DB, start listening
+    ├── app.js                   # Express app: middleware and routes
+    ├── db.js                    # Postgres pool and migration runner
+    ├── schemas.js               # Zod validation schemas
+    ├── db/migrations/           # Numbered SQL migrations
+    │   └── 001_init.sql
+    ├── routes/                  # URL to controller mapping
+    ├── controllers/             # Request handling (auth, upload, chat)
+    ├── middleware/              # auth, validate, errorHandler
+    ├── services/                # gemini, embeddings, retrieval
+    └── utils/AppError.js        # Error class carrying an HTTP status
 ```
 
-- `client/` — Next.js frontend.
-- `client/app/` — Landing page, login, registration, and dashboard.
-- `server/controllers/` — API request-handling logic.
-- `server/routes/` — Backend API routes.
-- `server/database.js` — MySQL database configuration and table definitions.
-- `server/server.js` — Express application entry point.
+The backend is layered: **routes → controllers → services → database**. `app.js` builds the Express app and `server.js` starts it, so the app can be imported without opening a port (useful for testing).
+
+## 🗄️ Database Schema
+
+| Table | Purpose |
+|---|---|
+| `users` | Accounts, with bcrypt password hashes |
+| `pdf_files` | Uploaded PDFs (stored as `bytea`) |
+| `chunks` | Text chunks with page number, a `vector(768)` embedding, and a generated `tsvector` column |
+| `chat_session` | Conversations, one per user chat |
+| `chat_messages` | Questions, answers, and citations (`jsonb`) |
+| `_migrations` | Records which migration files have already run |
+
+All foreign keys use `ON DELETE CASCADE`: deleting a PDF removes its chunks, and deleting a user removes everything they own. The `chunks` table has an HNSW index on `embedding` (cosine operator class) and a GIN index on the keyword-search column.
+
+Migrations run automatically when the server starts. Each `.sql` file in `server/db/migrations/` runs once, inside a transaction, in filename order.
 
 ## 🔌 API Endpoints
 
+All routes except `/`, `/health`, `/register/users`, and `/login/users` require the header `Authorization: Bearer <token>`.
+
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/register/users` | Register a new user |
-| `POST` | `/login/users` | Log in a user |
-| `POST` | `/upload/files` | Upload a PDF |
-| `GET` | `/upload/files/:id` | Retrieve a user's uploaded files |
-| `DELETE` | `/upload/deleteFiles/:id` | Delete an uploaded PDF |
+| `GET` | `/health` | Health check |
+| `POST` | `/register/users` | Register a user (`username` 3–30 chars, `password` 8–72 chars) |
+| `POST` | `/login/users` | Log in and receive a JWT |
+| `POST` | `/upload/files` | Upload a PDF (`multipart/form-data`, field `pdf`) |
+| `GET` | `/upload/files` | List the current user's PDFs |
+| `DELETE` | `/upload/deleteFiles/:id` | Delete a PDF and its chunks |
 | `POST` | `/chat/session` | Create a chat session |
-| `POST` | `/chat/ask/:id` | Ask a question using document retrieval |
-| `GET` | `/chat/session/:userid` | Retrieve a user's chat sessions |
-| `GET` | `/chat/messages/:sessionId` | Retrieve messages for a session |
+| `GET` | `/chat/session` | List the current user's chat sessions |
+| `POST` | `/chat/ask` | Ask a question (`multipart/form-data` with `question` and `sessionId`) |
+| `GET` | `/chat/messages/:sessionId` | Get the messages of a session |
 
-The exact request bodies, authorization requirements, and response formats depend on the backend implementation.
+Errors are returned as JSON in the form `{ "success": false, "message": "..." }`, with a meaningful status code (400 validation, 401 unauthenticated, 404 not found, 409 conflict, 413 file too large, 422 unreadable PDF, 429 rate limited).
 
 ## 🚀 Getting Started
 
 ### Prerequisites
 
-- Node.js 18 or later
+- Node.js 20.11 or later
 - npm
-- A MySQL database
-- A Google Gemini API key
+- A free [Supabase](https://supabase.com) project (PostgreSQL with pgvector)
+- A [Google Gemini API key](https://aistudio.google.com/apikey)
 
 ### 1. Clone the repository
 
@@ -149,14 +176,27 @@ git clone https://github.com/Saniya0804/ChatSensei.git
 cd ChatSensei
 ```
 
-### 2. Configure the backend
+### 2. Set up the database
+
+1. Create a Supabase project and save the database password (use letters and numbers only, so that the connection URL stays valid).
+2. In the Supabase **SQL Editor**, enable pgvector:
+   ```sql
+   create extension if not exists vector;
+   ```
+3. Click **Connect**, choose the **Session pooler** connection string in URI format, and replace `[YOUR-PASSWORD]` with your password.
+
+You do not need to create tables by hand. The migration runner creates them on the first start.
+
+### 3. Configure and start the backend
 
 ```bash
 cd server
 npm install
 ```
 
-Create a `.env` file inside the `server/` directory:
+If npm reports an `ERESOLVE` conflict involving `zod`, check that `zod` is on version 3 (`npm i zod@3`).
+
+Create `server/.env`:
 
 ```env
 PORT=8000
@@ -164,122 +204,108 @@ PORT=8000
 # Google Gemini API
 GOOGLE_API_KEY=your_gemini_api_key
 
-# Aiven MySQL Database
-DB_HOST=your_mysql_host
-DB_USER=your_mysql_username
-DB_PASSWORD=your_mysql_password
-DB_NAME=your_database_name
-DB_PORT=your_mysql_port
-DB_SSL=true
+# Supabase PostgreSQL (session pooler connection string)
+DATABASE_URL=postgresql://postgres.<project-id>:<password>@<host>.pooler.supabase.com:5432/postgres
 
 # Authentication
-JWT_SECRET=your_strong_random_secret
+JWT_SECRET=your_long_random_secret
 JWT_EXPIRES_IN=7d
 
-# Frontend
+# Frontend origin(s), comma-separated
 FRONTEND_URL=http://localhost:3000
 ```
 
-Replace the placeholder values with your own credentials. Ensure the backend code reads these variables from `process.env` and configures the MySQL SSL connection correctly.
+Generate a strong secret with:
 
-Start the backend using the script defined in `package.json`:
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+```
+
+Start the backend:
 
 ```bash
 npm run dev
 ```
 
-If configured for port 8000, the backend runs at:
+You should see `Connected to PostgreSQL database` and `server is running on port 8000`. On the very first start you will also see `migrated 001_init.sql`.
 
-`http://localhost:8000`
+### 4. Configure and start the frontend
 
-### 3. Configure the frontend
-
-Open a new terminal:
+In a new terminal:
 
 ```bash
 cd client
 npm install
 ```
 
-Configure the frontend API URL using the environment variable name expected by your code. For example, if the application uses `NEXT_PUBLIC_API_URL`, create `client/.env.local`:
+Create `client/.env.local`:
 
 ```env
 NEXT_PUBLIC_API_URL=http://localhost:8000
 ```
 
-Make sure the frontend actually references this variable. If your code uses a different variable name, configure that instead.
-
-Start the frontend:
+Without this variable, the frontend falls back to the deployed Render backend. Start the frontend and open [http://localhost:3000](http://localhost:3000):
 
 ```bash
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000).
+## ☁️ Deployment
 
-## ☁️ Production Deployment
+### Backend on Render
 
-### Frontend — Vercel
+| Setting | Value |
+|---|---|
+| Root directory | `server` |
+| Build command | `npm install` |
+| Start command | `npm start` |
 
-The Next.js frontend is deployed on Vercel.
+Environment variables: `DATABASE_URL`, `GOOGLE_API_KEY`, `JWT_SECRET`, `JWT_EXPIRES_IN`, and `FRONTEND_URL` (set to your Vercel URL). Render provides `PORT` itself. Use the Supabase **session pooler** connection string, not the direct connection, which can be IPv6-only.
 
-**Live URL:** [https://chat-sensei-omega.vercel.app](https://chat-sensei-omega.vercel.app)
+### Frontend on Vercel
 
-Configure the production API URL in Vercel to point to the deployed Render backend, using the environment variable name expected by the frontend code.
+Set the root directory to `client` and add `NEXT_PUBLIC_API_URL` pointing at the Render backend. This variable is baked in at build time, so redeploy after changing it.
 
-### Backend — Render
+### Database on Supabase
 
-The Express backend is deployed on Render.
+Run `create extension if not exists vector;` once in a new project. Tables are created by the migration runner when the backend first starts.
 
-**Backend URL:** [https://chatsensei-api.onrender.com](https://chatsensei-api.onrender.com)
+## 🔒 Security
 
-Configure these environment variables in the Render dashboard:
+- Passwords are hashed with bcrypt, and the login endpoint returns the same message for an unknown user and a wrong password.
+- Every query is parameterized, which prevents SQL injection.
+- The user identity comes from the verified JWT, never from client-supplied fields.
+- Chats, messages, and files are checked for ownership on every request, so users cannot read or write each other's data.
+- Request bodies are validated with Zod. JSON bodies are limited to 100 KB, and uploads to 10 MB with a PDF magic-byte check.
+- `helmet` sets security headers. CORS is limited to the configured frontend origins.
+- Global and per-endpoint rate limits protect against abuse, with a stricter limit on login and registration.
+- Error responses never leak internal details. Unexpected errors are logged on the server and returned as a generic message.
+- The system prompt treats document text as untrusted and instructs the model not to follow instructions found inside it. This reduces prompt-injection risk but does not eliminate it.
+- Secrets live in environment variables, and `.env` files are never committed.
 
-- `PORT`
-- `GOOGLE_API_KEY`
-- `DB_HOST`
-- `DB_USER`
-- `DB_PASSWORD`
-- `DB_NAME`
-- `DB_PORT`
-- `DB_SSL`
-- `JWT_SECRET`
-- `JWT_EXPIRES_IN`
-- `FRONTEND_URL`
+RAG grounds answers in your documents, but it does not guarantee that every answer is correct.
 
-Set the production frontend origin to:
+## ⚠️ Known Limitations
 
-```env
-FRONTEND_URL=https://chat-sensei-omega.vercel.app
-```
+- Each question is answered independently, so the assistant has no memory of earlier messages in a chat.
+- Answers are returned all at once, not streamed, and Markdown in answers is shown as plain text.
+- Scanned (image-only) PDFs are not supported, because there is no OCR.
+- PDF processing happens during the upload request, so large files make the upload slow.
+- PDFs are stored in the database, which counts against the free 500 MB Supabase limit.
+- The JWT is stored in `localStorage`.
+- Retrieval uses vector similarity only, and there are no automated tests yet.
+- On the free tiers, Render sleeps when idle and Supabase pauses projects after about a week of inactivity.
 
-Ensure the backend CORS configuration allows this origin.
+## 🛣️ Roadmap
 
-### Database — Aiven for MySQL
+- Automated tests and a GitHub Actions CI pipeline
+- Conversation memory with question rewriting
+- Streaming responses and Markdown rendering
+- A citations panel in the UI
+- Hybrid search (keyword plus vector) and a small evaluation set to measure retrieval quality
+- Background ingestion queue and object storage for PDFs
+- Cookie-based authentication with refresh tokens
 
-ChatSensei uses a managed MySQL database hosted on Aiven.
+## 👩‍💻 Author
 
-Configure the Aiven connection details through the backend environment variables. Ensure the required database and tables exist and that the backend connects using the appropriate SSL settings.
-
-Never publish database credentials in source code or GitHub.
-
-## 🧠 RAG Pipeline
-
-1. **Document loading:** Load saved PDFs and supported temporary uploads.
-2. **Text extraction:** Parse the PDF content.
-3. **Chunking:** Split text into approximately 1,000-character chunks with 200-character overlap, depending on the configured splitter.
-4. **Embedding generation:** Generate embeddings with `gemini-embedding-001`.
-5. **Vector indexing:** Index the embeddings using HNSW.
-6. **Semantic retrieval:** Retrieve relevant chunks for the user's question.
-7. **Answer generation:** Pass retrieved context to `gemini-2.5-flash` through the LangChain retrieval pipeline.
-8. **Conversation storage:** Save questions and answers in MySQL, associated with the relevant chat session.
-
-RAG helps ground responses in document content but does not guarantee that every generated answer will be correct.
-
-## 🔒 Security and Reliability
-
-- Store API keys and passwords in environment variables or your hosting provider's secret manager.
-- Never commit `.env` files or production secrets to GitHub.
-- Store passwords as secure hashes using a suitable password-hashing algorithm.
-- Use a strong, randomly generated JWT secret.
-- Validate uploaded file types
+**Saniya** — [GitHub](https://github.com/Saniya0804)

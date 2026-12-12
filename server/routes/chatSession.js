@@ -10,7 +10,7 @@ const upload=multer({
     storage
 })
 router.post("/session",requireAuth,session);
-router.post("/ask", requireAuth, upload.single("tempPdf"), validate(askSchema), ask);
+router.post("/ask", requireAuth, validate(askSchema), ask);
 router.get("/session",requireAuth,getSession);
 router.get("/messages/:sessionId",requireAuth,getMessages);
 export default router;

@@ -2,6 +2,12 @@
 import { API_URL } from "../config";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+type Citation = {
+    n: number;
+    filename: string;
+    page: number | null;
+    snippet: string;
+};
 export default function Dashboard() {
     const router = useRouter();
     const [activeTab, setActiveTab] = useState("upload");
@@ -18,9 +24,17 @@ export default function Dashboard() {
     const [question, setQuestion] = useState("");
 
     const [messages, setMessages] = useState<
-        { question: string; answer: string }[]
-    >([]);
+    {
+        question: string;
+        answer: string;
+        sources?: Citation[] | null;
+    }[]
+>([]);
 
+const [selectedCitation, setSelectedCitation] = useState<{
+    messageIndex: number;
+    source: Citation;
+} | null>(null);
 
     const [sessions, setSessions] = useState<
         { id: number; session_name: string }[]
@@ -160,7 +174,7 @@ else {
                 setSelectedSessionName("New Chat");
 
                 setMessages([]);
-
+setSelectedCitation(null);
                 setQuestion("");
 
                 fetchSessions();
@@ -196,23 +210,19 @@ else {
 
             setSending(true);
 
-            const formData = new FormData();
-
-            formData.append("question", question);
-
-            formData.append(
-                "sessionId",
-                currentSessionId.toString()
-            );
 
             const response = await fetch(
                 `${API_URL}/chat/ask`,
                 {
                     method: "POST",
                     headers: {
+                        "Content-Type": "application/json",
                         "Authorization": `Bearer ${token}`
                     },
-                    body: formData
+                    body: JSON.stringify({
+                        question,
+                        sessionId: currentSessionId
+                    })
                 }
             );
 
@@ -223,10 +233,11 @@ else {
                     ...prev,
                     {
                         question,
-                        answer: data.answer
+                        answer: data.answer,
+                        sources:data.sources || []
                     }
                 ]);
-
+setSelectedCitation(null);
                 fetchSessions();
 
                 setQuestion("");
@@ -301,7 +312,7 @@ const token = localStorage.getItem("token");
         setSelectedSessionName(sessionName);
 
         setQuestion("");
-
+setSelectedCitation(null);
 const token = localStorage.getItem("token");
         if (!token) {
             alert("please login first");
@@ -869,13 +880,90 @@ const token = localStorage.getItem("token");
                                                 </div>
 
 
-                                                <div className="flex-1 pt-1">
+                           <div className="flex-1 pt-1">
 
-                                                    <p className="text-sm text-slate-300 leading-7 whitespace-pre-wrap">
-                                                        {msg.answer}
-                                                    </p>
+    {/* AI Answer */}
+    <p className="text-sm text-slate-300 leading-7 whitespace-pre-wrap">
+        {msg.answer}
+    </p>
 
-                                                </div>
+    {/* Citation Chips */}
+    {msg.sources && msg.sources.length > 0 && (
+        <div className="mt-4">
+
+            <p className="text-xs text-slate-500 mb-2">
+                Sources
+            </p>
+
+            <div className="flex flex-wrap gap-2">
+
+                {msg.sources.map((source) => (
+                    <button
+                        key={source.n}
+                        onClick={() => {
+                            setSelectedCitation({
+                                messageIndex: index,
+                                source
+                            });
+                        }}
+                        className={`text-xs px-3 py-2 rounded-lg border transition ${
+                            selectedCitation?.messageIndex === index &&
+                            selectedCitation?.source.n === source.n
+                                ? "bg-indigo-500/20 border-indigo-500 text-indigo-300"
+                                : "bg-slate-900 border-slate-700 text-slate-400 hover:border-indigo-500 hover:text-indigo-300"
+                        }`}
+                    >
+                        [{source.n}] {source.filename} · p.{source.page ?? "?"}
+                    </button>
+                ))}
+
+            </div>
+        </div>
+    )}
+
+    {/* Selected Citation Details */}
+    {selectedCitation?.messageIndex === index && (
+        <div className="mt-4 bg-slate-900 border border-indigo-500/30 rounded-xl p-4">
+
+            <div className="flex justify-between items-start gap-3">
+
+                <div>
+                    <h4 className="text-sm font-semibold text-indigo-300">
+                        Citation [{selectedCitation.source.n}]
+                    </h4>
+
+                    <p className="text-xs text-slate-400 mt-1">
+                        {selectedCitation.source.filename}
+                    </p>
+
+                    <p className="text-xs text-slate-500 mt-1">
+                        Page: {selectedCitation.source.page ?? "Unknown"}
+                    </p>
+                </div>
+
+                <button
+                    onClick={() => setSelectedCitation(null)}
+                    className="text-slate-500 hover:text-white text-sm"
+                >
+                    ✕
+                </button>
+            </div>
+
+            <div className="mt-4 border-t border-slate-800 pt-3">
+
+                <p className="text-xs text-slate-500 mb-2">
+                    Retrieved document excerpt
+                </p>
+
+                <p className="text-sm text-slate-300 leading-6 whitespace-pre-wrap">
+                    {selectedCitation.source.snippet}
+                </p>
+
+            </div>
+        </div>
+    )}
+
+</div>
 
                                             </div>
 
